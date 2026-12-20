@@ -60,7 +60,7 @@ go through the migration runner ([§7.4](#74-schema-migrations)), never by editi
 | `core` | JSON, the compiled graph model, retry policy, execution mode, wire records | `wiggle-core` |
 | `proto` | the `WiggleControlPlane` gRPC service + generated stubs | `wiggle-proto` |
 | `client` | the workflow DSL, `WiggleClient`, the pulling `Worker` | `wiggle-client` |
-| `server` | engine, cluster manager, housekeeper, queue-lag monitor, gRPC API, `/healthz` probe, in-memory store, injected `StorageFactory` | `wiggle-server` |
+| `server` | engine, cluster manager, housekeeper, gRPC API, `/healthz` probe, in-memory store, injected `StorageFactory` | `wiggle-server` |
 | `jdbc` | shared dialect-aware, HikariCP-pooled JDBC store | `wiggle-jdbc` |
 | `postgres` | PostgreSQL dialect, plus H2 for tests and local runs, and the `PostgresStorageFactory` that maps a URL scheme to one of them | `wiggle-postgres` |
 | `election` | leader election by announce-and-heartbeat, used for intra-cluster leadership | *(not published)* |
@@ -82,12 +82,91 @@ clash with anything already on the classpath). See the README's install section 
 
 ## 4. Running it
 
-### 4.1 Single node (in-memory) — dev default
+### 4.1 Quickstart: Docker server + Java client
+
+Start a local server in a terminal. This uses the in-memory store, so stopping the container resets
+its data:
 
 ```bash
-./gradlew :dist:run                          # gRPC on :8080, in-memory store
-./gradlew :example:run                          # embedded server + worker + a few orders, one JVM
+docker run --rm --name wiggle -p 8080:8080 hadielmougy/wiggle:0.0.10
 ```
+
+In a second terminal, create a Java 21 Gradle project. Add this `build.gradle.kts`:
+
+```kotlin
+plugins {
+    application
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation("sh.wiggle:wiggle-client:0.0.10")
+}
+
+java {
+    toolchain {
+        languageVersion.set(JavaLanguageVersion.of(21))
+    }
+}
+
+application {
+    mainClass.set("demo.Hello")
+}
+```
+
+Save this as `src/main/java/demo/Hello.java`:
+
+<!-- snippet: onboarding-quickstart/quickstart -->
+```java
+package demo;
+
+import com.wiggle.client.WiggleClient;
+import com.wiggle.client.flow.FlowSpec;
+import com.wiggle.core.InstanceView;
+
+import java.time.Duration;
+
+public final class Hello {
+    public record Greeting(String name, String message) {}
+
+    interface GreetingSteps {
+        Greeting greet(Greeting context);
+    }
+
+    static final class GreetingHandler implements GreetingSteps {
+        @Override
+        public Greeting greet(Greeting context) {
+            return new Greeting(context.name(), "Hello, " + context.name());
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        FlowSpec hello = FlowSpec.define("hello", 1, Greeting.class, GreetingSteps.class,
+                (f, s) -> f.thenApply(s::greet));
+
+        try (WiggleClient client = new WiggleClient("localhost:8080")) {
+            client.register(hello, new GreetingHandler());
+            client.start();
+
+            String id = client.start(hello, new Greeting("Ada", ""));
+            InstanceView result = client.awaitCompletion(id, Duration.ofSeconds(10));
+
+            System.out.println(result.status());  // COMPLETED
+            System.out.println(result.context()); // {name=Ada, message=Hello, Ada}
+        }
+    }
+}
+```
+
+Run the app with `./gradlew run`. It registers a workflow, starts a worker that pulls its step,
+submits an instance, and waits for completion. You should see `COMPLETED` and a context containing
+`Greeting[name=Ada, message=Hello, Ada]`. Stop the server with Ctrl-C when finished.
+
+Prefer to run the server from source? `./gradlew :dist:run` starts the same in-memory server; the
+Java client still connects to `localhost:8080`.
 
 ### 4.2 Server + workers as separate processes
 
@@ -262,9 +341,11 @@ class OrderHandlers implements OrderSteps {
 }
 ```
 
-Publish it with `client.register(orders)`, and bind the steps on a worker with
-`new Worker(client, "w").registerHandler(new OrderHandlers())` — the worker fetches the graph and matches
-against it; it is never given the topology.
+Publish it and bind its steps in one call, `client.register(orders, new OrderHandlers())`, then
+`client.start()` to run the worker the client created for them; either call takes `WorkerOptions`.
+For more than one worker per process, or a worker in a process that does not publish, publish with
+`client.register(orders)` and bind on `new Worker(client, "w").registerHandler(new OrderHandlers())`.
+Either way the worker fetches the graph and matches against it; it is never given the topology.
 A `combine` node (`merge`) must have an explicit handler, whose return is the COMPLETE post-join
 context. Its parameters are found **by type**, in any order: each takes the arm whose last step
 produces its type, and a parameter whose type no arm produces receives the pre-fork context. Arms of
@@ -421,8 +502,6 @@ variables in [§6.7](#67-example-worker--benchmark-variables) are conventions of
 | `WIGGLE_RETRY_TIMER_MIN_MILLIS` | `wiggle.retry.timerMinMillis` | `1000` | a retry backing off at least this long waits off the dispatch queue (WAITING) and is made dispatchable by the housekeeper once due, so it can land up to one housekeeping tick late; a shorter backoff waits READY. Keep it at or above `WIGGLE_POLL_INTERVAL_MILLIS` |
 | `WIGGLE_ADAPTIVE_FALLBACK_POLL` | `wiggle.adaptive.fallback` | `false` | freshly-parked long-polls re-claim quickly (fallback÷4) and decay to the configured interval — cuts cross-node dispatch latency in a multi-node cluster (measured: p50 105 → 30 ms); idle DB cost bounded |
 | `WIGGLE_LOOP_MAX_ITERATIONS` | `wiggle.loop.max.iterations` | `10000` | default `repeatWhile` budget — a loop guard may evaluate true at most this many times before the instance FAILS with a clear error; per-loop override via `repeatWhile(guard, maxIterations, body)` |
-| `WIGGLE_QUEUE_LAG_CHECK_INTERVAL_MILLIS` | `wiggle.queueLag.checkIntervalMillis` | `5000` | how often the leader checks the backlog ([§7.6](#76-queue-lag-monitoring)) |
-| `WIGGLE_QUEUE_LAG_WARN_MILLIS` | `wiggle.queueLag.warnThresholdMillis` | `10000` | WARN once the backlog isn't draining within this budget |
 
 ### 6.4 Execution modes
 
@@ -680,16 +759,35 @@ for (WiggleClient.SearchHit hit : r.hits()) {
 }
 ```
 
-**By meaning.** With an embedder, a search can rank by closeness in meaning rather than by the
-words: `client.search(text, …, semantic = true)` (the overload's last argument), or **by meaning**
-in the portal. Set `WIGGLE_EMBEDDER=http` with `WIGGLE_EMBEDDER_URL` (an OpenAI-compatible API root
-such as `https://api.openai.com/v1` or Ollama's `http://localhost:11434/v1`), `_MODEL`,
-`_DIMENSION` and `_API_KEY`; `WIGGLE_EMBEDDER=hashing` tries the path with no model at all. Install
-pgvector on the search database for an HNSW index; without it vectors are compared in Java, exactly
-and by scan, which suits thousands of documents rather than millions. Semantic search starts once
-every existing document has a vector. Changing the model builds a new index beside the old one, and
-queries switch when it is complete, as long as the old model stays configured as
-`WIGGLE_EMBEDDER_PREVIOUS_MODEL` until then.
+**Search attributes.** Words find text; to filter on a value (a region, an amount, a flag), have the
+flow declare it. The indexer then reads it from the instance's context each time it indexes the
+instance, so it follows the context as it changes, and keeps it in a table of its own with an index
+on the value. Declare a text, whole-number, decimal or boolean value by its dotted path in the
+context; a flow declares at most 16, and changing the declaration is a new version.
+
+<!-- snippet: search-attributes/declare -->
+```java
+FlowSpec orders = FlowSpec.define("regional-orders", 1, QueuesSnippet.RegionalOrder.class,
+        QueuesSnippet.RegionalSteps.class, (f, s) -> f
+        .searchAttribute("region", AttrType.STRING, "customer.region")   // read from the instance's context
+        .searchAttribute("total", AttrType.DECIMAL, "total")
+        .thenApply(s::validate)
+        .thenApply(s::charge, "payments"));
+```
+
+Then filter on them. Attributes are declared per flow, so a search that filters on them must name the
+workflow. Text and boolean attributes compare for equality; numbers also by `<`, `<=`, `>` and
+`>=`. Every filter must hold (at most eight), and they combine with the words, which may be empty.
+An instance that lacks the attribute, or holds it as another type, does not match. Only instances
+indexed after the flow declared the attribute carry it.
+
+<!-- snippet: search-attributes/query -->
+```java
+// EU orders of 1000 or more: the attributes need the workflow, the words are optional
+WiggleClient.SearchResult r = client.search("", "regional-orders", null, null, null, 50, false, List.of(
+        AttributeFilter.eq("region", "eu"),
+        AttributeFilter.ge("total", 1000)));
+```
 
 In the portal, pick **full text** next to the Instances search box. Searches see only the workflows
 the caller may read. With several search shards, documents spread by instance id; add or drain one
@@ -700,9 +798,6 @@ and the leader moves documents in the background, a batch a minute.
 | `WIGGLE_SEARCH_ENABLED` | `false` | search on the one database |
 | `WIGGLE_SEARCH_RETENTION_MILLIS` | 30 days | how long a document outlives its instance's last change |
 | `WIGGLE_SEARCH_WORKFLOWS` | *(all)* | comma-separated workflows to index |
-| `WIGGLE_EMBEDDER` | `none` | `none`, `hashing` or `http` |
-| `WIGGLE_EMBEDDER_URL` / `_MODEL` / `_DIMENSION` / `_API_KEY` | *(unset)* | the embedding API, model, vector size and key |
-| `WIGGLE_EMBEDDER_PREVIOUS_MODEL` / `_DIMENSION` | *(unset)* | the model being replaced, while the new index builds |
 
 ### 7.2 Storage backends
 
@@ -798,13 +893,7 @@ The registry behind it is in memory and deliberately not durable — it is writt
 and must cost a map write — so it knows only its own node's pollers, and coverage is therefore
 reported per node. A worker that stops polling stops counting as cover once its entry times out.
 
-### 7.6 Queue-lag monitoring
-
-The leader watches whether the dispatchable backlog is draining fast enough (backlog vs
-cluster-wide completion rate) and logs a `WARNING` when it isn't — a sign of too few workers, a
-stuck worker pool, or a slow step. Tune with the two `WIGGLE_QUEUE_LAG_*` knobs ([§6.3](#63-server--engine-cluster--housekeeping)).
-
-### 7.7 Benchmarking
+### 7.6 Benchmarking
 
 ```bash
 # in-memory (async ≈ sync, commits are free):
